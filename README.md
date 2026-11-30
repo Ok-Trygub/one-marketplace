@@ -811,7 +811,7 @@ deploy.yml
 |---|---|---|
 | `gates` | actionlint, сходинка 1 `tsc --noEmit` + ESLint, сходинка 2 oasdiff проти спеки базової гілки, сходинка 3 dependency-cruiser | ненульовий код будь-якого інструмента |
 | `pact` | контракт споживача, верифікація провайдера, can-i-deploy з #16 | `deployable=false` |
-| `build` | єдина збірка образу, push у GHCR з тегом `github.sha`, digest у `outputs` | помилка збірки |
+| `build` | єдина збірка образу через `scripts/ci-build.sh`, push у GHCR з тегом `github.sha`, digest у `outputs`; скрипт сам дописує рядок у `build.log` на кожен свій виклик | помилка збірки |
 | `scan` | сходинка 4, `npm run scan` з #28 по образу за digest, `SCAN_MAX=20` | `gate=fail` |
 | `oidc` | просить ID-токен GitHub, перевіряє підпис по `jwks_uri` і `oidc/policy.json` | `policy-allow=0` |
 | `deploy` | kind у раннері, `pulumi preview --json`, гейт вартості, `pulumi up` з digest, `demo:rollout` | `gate=fail` без лейбла, `failed≠0`, секрет у маніфесті |

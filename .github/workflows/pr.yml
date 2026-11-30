@@ -108,7 +108,7 @@ jobs:
       packages: write
     outputs:
       digest: ${{ steps.push.outputs.digest }}
-      image-ref: ${{ steps.record.outputs.image-ref }}
+      image-ref: ${{ steps.push.outputs.image-ref }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -123,34 +123,21 @@ jobs:
       - name: Build secret for the image
         run: printf 'ci-placeholder-token' > "$RUNNER_TEMP/npm_token"
 
-      - name: Build once and push
+      - name: docker buildx build once, push, and record the invocation in build.log
         id: push
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: docker/Dockerfile
-          push: true
-          provenance: false
-          sbom: false
-          secret-files: npm_token=${{ runner.temp }}/npm_token
-          tags: |
-            ${{ env.IMAGE_NAME }}:${{ github.sha }}
-            ${{ env.IMAGE_NAME }}:pr-head-${{ github.event.pull_request.head.sha }}
-
-      - name: Record the build
-        id: record
         env:
-          DIGEST: ${{ steps.push.outputs.digest }}
           IMAGE_REF: ${{ env.IMAGE_NAME }}:${{ github.sha }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/evidence"
-          echo "build run=$GITHUB_RUN_ID image=$IMAGE_REF digest=$DIGEST" >> "$RUNNER_TEMP/evidence/build.log"
-          echo "image-ref=$IMAGE_REF" >> "$GITHUB_OUTPUT"
+          EXTRA_TAGS: ${{ env.IMAGE_NAME }}:pr-head-${{ github.event.pull_request.head.sha }}
+          NPM_TOKEN_FILE: ${{ runner.temp }}/npm_token
+          BUILD_LOG: ${{ runner.temp }}/evidence/build.log
+        run: bash scripts/ci-build.sh
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
         with:
           name: evidence-build
           path: ${{ runner.temp }}/evidence/build.log
+          if-no-files-found: ignore
 
   scan:
     needs: build
@@ -194,6 +181,7 @@ jobs:
       aud: ${{ steps.gate.outputs.aud }}
       sub: ${{ steps.gate.outputs.sub }}
       sig-verified: ${{ steps.gate.outputs.sig-verified }}
+      policy-allow: ${{ steps.gate.outputs.policy-allow }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -248,22 +236,28 @@ jobs:
           OIDC_AUD: ${{ needs.oidc.outputs.aud }}
           OIDC_SUB: ${{ needs.oidc.outputs.sub }}
           OIDC_SIG_VERIFIED: ${{ needs.oidc.outputs.sig-verified }}
+          OIDC_POLICY_ALLOW: ${{ needs.oidc.outputs.policy-allow }}
           SCAN_EXIT: ${{ needs.scan.outputs.exit }}
         run: |
           mkdir -p pipeline-evidence
           cd pipeline-evidence
           touch build.log deploy.txt
+          creds_source=none
+          if [ "$OIDC_SIG_VERIFIED" = 1 ] && [ "$OIDC_POLICY_ALLOW" = 1 ]; then
+            creds_source=oidc
+          fi
           {
             echo "run-id=$GITHUB_RUN_ID"
             echo "head-sha=$HEAD_SHA"
             echo "image-ref=$IMAGE_REF"
             echo "built-digest=$BUILT_DIGEST"
             echo "build-invocations=$(wc -l < build.log | tr -d ' ')"
-            echo "creds-source=oidc"
+            echo "creds-source=$creds_source"
             echo "oidc-iss=$OIDC_ISS"
             echo "oidc-aud=$OIDC_AUD"
             echo "oidc-sub=$OIDC_SUB"
             echo "oidc-sig-verified=$OIDC_SIG_VERIFIED"
+            echo "oidc-policy-allow=$OIDC_POLICY_ALLOW"
             echo "gate-scan-exit=$SCAN_EXIT"
             cat deploy.txt
           } > evidence.txt
