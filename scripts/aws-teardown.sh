@@ -15,8 +15,8 @@ fi
 
 STATE="$(mktemp)"
 for project in demo base; do
-    (cd "$ROOT/infra/$project" && pulumi stack export --stack "$project")
-done | jq -s '[.[].deployment.resources[]?]' > "$STATE"
+    (cd "$ROOT/infra/$project" && pulumi stack export --stack "$project") || exit 1
+done | jq -s '[.[].deployment.resources[]?]' > "$STATE" || { echo "pulumi stack export failed, the state of demo and base is unknown" >&2; rm -f "$STATE"; exit 1; }
 
 state_count() { jq --arg prefix "$1" '[.[] | select(.type | startswith($prefix))] | length' "$STATE"; }
 
@@ -29,20 +29,13 @@ api_count() {
     fi
 }
 
-tagged_count() {
-    local arns deleted
-    arns=$(aws resourcegroupstaggingapi get-resources --region "$1" --tag-filters "$TAG" --query 'ResourceTagMappingList[].ResourceARN' --output json) || { echo unavailable; return; }
-    deleted=$(aws ec2 describe-nat-gateways --region "$1" --filter Name=state,Values=deleted --query 'NatGateways[].NatGatewayId' --output json 2>/dev/null || echo '[]')
-    jq -n --argjson arns "$arns" --argjson deleted "${deleted:-[]}" '[$arns[] | select((split("/") | last) as $id | ($deleted | index($id)) | not)] | length'
-}
-
 tagged=0; rds=0; alb=0; nat=0; eip=0
 for region in "${REGIONS[@]}"; do
-    region_tagged=$(tagged_count "$region")
+    region_tagged=$(aws resourcegroupstaggingapi get-resources --region "$region" --tag-filters "$TAG" --query 'length(ResourceTagMappingList)') || exit 1
     region_rds=$(api_count rds describe-db-instances --region "$region" --query 'length(DBInstances)')
     region_alb=$(api_count elbv2 describe-load-balancers --region "$region" --query 'length(LoadBalancers)')
-    region_nat=$(api_count ec2 describe-nat-gateways --region "$region" --filter Name=state,Values=available --query 'length(NatGateways)')
-    region_eip=$(api_count ec2 describe-addresses --region "$region" --query 'length(Addresses)')
+    region_nat=$(aws ec2 describe-nat-gateways --region "$region" --filter Name=state,Values=available,pending --query 'length(NatGateways)') || exit 1
+    region_eip=$(aws ec2 describe-addresses --region "$region" --query 'length(Addresses)') || exit 1
 
     if [ "$region_rds" = unavailable ]; then
         echo "region-$region-rds-source=pulumi-state, the RDS API is not available here"
