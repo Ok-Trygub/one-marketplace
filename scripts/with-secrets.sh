@@ -19,6 +19,7 @@ fi
 cd "$ROOT"
 
 if [ -n "${INFISICAL_UNIVERSAL_AUTH_CLIENT_ID:-}" ] && [ -n "${INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET:-}" ] && [ -z "${INFISICAL_TOKEN:-}" ]; then
+    export INFISICAL_API_URL="${INFISICAL_API_URL:-https://eu.infisical.com/api}"
     INFISICAL_TOKEN="$(infisical login --method=universal-auth --client-id="$INFISICAL_UNIVERSAL_AUTH_CLIENT_ID" --client-secret="$INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET" --silent --plain)"
     export INFISICAL_TOKEN
 fi
