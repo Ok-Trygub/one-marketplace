@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common'
-import { DataSource } from 'typeorm'
+import { DataSource, MoreThan } from 'typeorm'
+import type { EntityManager } from 'typeorm'
 import { Product } from '../entities/product.entity'
 import { OrderItem } from '../entities/order-item.entity'
 
@@ -31,8 +32,8 @@ export class ProductsRepository {
 
     constructor(private readonly dataSource: DataSource) {}
 
-    create(input: CreateProductInput): Promise<Product> {
-        const repository = this.dataSource.getRepository(Product)
+    create(input: CreateProductInput, manager: EntityManager = this.dataSource.manager): Promise<Product> {
+        const repository = manager.getRepository(Product)
 
         return repository.save(repository.create(input))
     }
@@ -43,6 +44,14 @@ export class ProductsRepository {
 
     findAll(): Promise<Product[]> {
         return this.dataSource.getRepository(Product).find({ order: { id: 'ASC' } })
+    }
+
+    findPage(limit: number, afterId?: string): Promise<Product[]> {
+        return this.dataSource.getRepository(Product).find({
+            where: afterId ? { id: MoreThan(afterId) } : {},
+            order: { id: 'ASC' },
+            take: limit,
+        })
     }
 
     findCard(id: string): Promise<ProductCardRow | undefined> {

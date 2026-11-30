@@ -1,0 +1,23 @@
+contour-trace-id=0a57b3069bcf3748bc13a3cf6cd27c96
+top-up-create-status=201
+top-up-status-before=pending
+provider-webhook-status=200
+top-up-status-after=succeeded
+contour-order-id=102
+unauthorized-status=401
+invalid-body-status=400
+invalid-body-content-type=application/problem+json; charset=utf-8
+create-status=201
+replay-status=201
+replay-header=true
+replay-same-order=1
+receipt-first-status=404
+receipt-status=200
+receipt-seconds=0.53
+receipt-total-matches=1
+final-status=paid
+foreign-order-status=403
+foreign-receipt-status=403
+trace-services=marketplace-api,marketplace-consumer,marketplace-relay
+prometheus-orders-created=2
+contour=pass

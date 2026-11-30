@@ -75,6 +75,8 @@ export const envSchema = z.object({
         message: 'must be a valid S3 bucket name: 3-63 lowercase letters, digits, dots or hyphens',
     }),
 
+    PAYMENT_WEBHOOK_SECRET: z.string().min(32),
+
     LOG_LEVEL: z
         .enum(['debug', 'info', 'warn', 'error'])
         .default('info'),

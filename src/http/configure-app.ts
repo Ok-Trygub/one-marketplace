@@ -4,6 +4,7 @@ import type { NextFunction, Request, Response } from 'express'
 import * as OpenApiValidator from 'express-openapi-validator'
 import type { INestApplication } from '@nestjs/common'
 import { ProblemExceptionFilter, sendProblem } from './problem.filter'
+import type { RawBodyRequest } from '../payments/webhook-signature.guard'
 import { metricsEndpoint, observeRequest, withRequestContext } from '../observability/http'
 
 type ValidationFailure = Error & { status?: number }
@@ -14,7 +15,13 @@ export const configureApp = (app: INestApplication): INestApplication => {
     app.use(withRequestContext)
     app.use(observeRequest)
     app.use('/metrics', metricsEndpoint)
-    app.use(json())
+    app.use(
+        json({
+            verify: (request, _response, rawBody) => {
+                ;(request as RawBodyRequest).rawBody = rawBody
+            },
+        }),
+    )
 
     app.use(
         OpenApiValidator.middleware({

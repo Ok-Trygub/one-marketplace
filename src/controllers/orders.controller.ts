@@ -32,7 +32,9 @@ import { IdempotencyKeyReusedError, PlaceOrderService } from '../services/place-
 import type { PlacedOrder } from '../services/place-order.service'
 import type { OrderStatus } from '../services/order-status.service'
 import type { Order } from '../entities/order.entity'
+import type { Receipt } from '../entities/receipt.entity'
 import { layerLogger } from '../observability/logger'
+import { DEFAULT_PAGE_SIZE, decodeCursor, toPage } from '../http/cursor'
 
 const log = layerLogger('orders.controller')
 
@@ -49,6 +51,14 @@ export type OrderResponse = {
     status: string
     items: OrderItemResponse[]
     total_cents: number
+}
+
+export type ReceiptResponse = {
+    id: string
+    order_id: string
+    event_id: string
+    total_cents: number
+    issued_at: string
 }
 
 export type CreateOrderBody = {
@@ -70,6 +80,14 @@ export const toOrderResponse = (order: Order): OrderResponse => ({
         price_cents: item.unitPrice,
     })),
     total_cents: order.total,
+})
+
+export const toReceiptResponse = (receipt: Receipt): ReceiptResponse => ({
+    id: receipt.id,
+    order_id: receipt.orderId,
+    event_id: receipt.eventId,
+    total_cents: receipt.total,
+    issued_at: receipt.issuedAt.toISOString(),
 })
 
 const isId = (value: string): boolean => /^\d+$/.test(value)
@@ -125,10 +143,12 @@ export class OrdersController {
     async list(
         @CurrentUser() user: AuthenticatedUser,
         @Query('limit') limit?: string,
-    ): Promise<{ items: OrderResponse[]; next_cursor: null }> {
-        const orders = await this.orders.listByUser(user.id, limit ? Number(limit) : 20)
+        @Query('cursor') cursor?: string,
+    ): Promise<{ items: OrderResponse[]; next_cursor: string | null }> {
+        const size = limit ? Number(limit) : DEFAULT_PAGE_SIZE
+        const page = toPage(await this.orders.listByUser(user.id, size + 1, decodeCursor(cursor)), size)
 
-        return { items: orders.map(toOrderResponse), next_cursor: null }
+        return { items: page.items.map(toOrderResponse), next_cursor: page.nextCursor }
     }
 
     @Post()
@@ -176,6 +196,29 @@ export class OrdersController {
         }
 
         return toOrderResponse(order)
+    }
+
+    @Get(':id/receipt')
+    async getReceipt(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string): Promise<ReceiptResponse> {
+        log.info({ orderId: id }, 'get receipt request')
+
+        const ownerId = isId(id) ? await this.orders.findOwnerId(id) : null
+
+        if (!ownerId) {
+            throw new NotFoundException(`Order '${id}' was not found`)
+        }
+
+        if (ownerId !== user.id) {
+            throw new ForbiddenException(`Order '${id}' belongs to another buyer`)
+        }
+
+        const receipt = await this.orders.findReceipt(id)
+
+        if (!receipt) {
+            throw new NotFoundException(`Receipt for order '${id}' is not issued yet`)
+        }
+
+        return toReceiptResponse(receipt)
     }
 
     @Patch(':id/status')

@@ -1,3 +1,290 @@
+# one-marketplace
+
+Backend маркетплейсу на NestJS. Покупець поповнює гаманець через платіжного провайдера, оформлює замовлення з товарів продавців, система списує склад і баланс в одній транзакції, видає чек у фоні і повідомляє власника замовлення про зміну статусу наживо. Продавець веде каталог і змінює статуси замовлень.
+
+## Курсовий проєкт
+
+### Схема
+
+```mermaid
+flowchart LR
+    client[Клієнт] -->|HTTP + JWT| api
+    psp[Платіжний провайдер] -->|POST /webhooks/payments, HMAC над сирим тілом| api
+    subgraph app[NestJS]
+        api[api: контролер → сервіс → репозиторій]
+        relay[relay: outbox → RabbitMQ]
+        consumer[consumer: order.placed → чек]
+    end
+    api -->|checkout, outbox в одній транзакції| pgb[(PgBouncer → PostgreSQL)]
+    relay -->|SKIP LOCKED| pgb
+    relay -->|publisher confirms| mq[(RabbitMQ, DLX)]
+    mq --> consumer
+    consumer -->|inbox + receipts| pgb
+    api --> redis[(Redis: кеш, ліміти, denylist, BullMQ)]
+    api --> s3[(S3-сумісне сховище)]
+    api -->|WebSocket, SSE| client
+    api & relay & consumer -->|OTLP| jaeger[Jaeger]
+    prom[Prometheus] -->|/metrics| api
+    grafana[Grafana] --> prom
+```
+
+Модулі: `controllers` приймають HTTP і перекладають помилки в коди, `services` тримають бізнес-правила, `repositories` і `checkout.service` працюють з БД, `messaging` відповідає за outbox, relay і споживача, `auth` за токени, ролі й власність, `payments` за підпис вебхука і звірку суми, `observability` за логи, метрики й трейси. Межі модулів перевіряє dependency-cruiser у конвеєрі, правила в `.dependency-cruiser.cjs`.
+
+### Головний контур
+
+Сценарій купівлі: покупець створює поповнення гаманця, і воно чекає оплати в статусі `pending`. Провайдер підтверджує оплату підписаним вебхуком, поповнення переходить у `succeeded`, гроші зараховуються. Покупець оформлює замовлення, система списує склад і баланс, фоновий споживач видає чек. Покупець читає фінальний статус поповнення, чек і замовлення окремими запитами. `demo:contour` грає роль провайдера: підписує подію тим самим `PAYMENT_WEBHOOK_SECRET`.
+
+| Ланка | Де в коді | Чим показати |
+|---|---|---|
+| 1. Клієнт викликає API | `POST /wallet/top-ups` у `src/controllers/wallet.controller.ts`, `POST /orders` у `src/controllers/orders.controller.ts` | `demo:contour`: `top-up-create-status=201`, `create-status=201` |
+| 2. Валідація | `express-openapi-validator` за `openapi/openapi.yaml` у `src/http/configure-app.ts`, помилки в `application/problem+json` | `invalid-body-status=400`, `invalid-body-content-type=application/problem+json` |
+| 3. Права доступу | `AuthGuard` і `RolesGuard` перевіряють хто ви, власність замовлення перевіряє контролер | `unauthorized-status=401`, `foreign-order-status=403`, `foreign-receipt-status=403` |
+| 4. Бізнес-логіка | перехід поповнення `pending` → `succeeded` у `WalletService.applyEvent` лише після підпису і звірки суми; `src/services/checkout.service.ts`: атомарні `UPDATE ... WHERE stock >= $1` і `balance >= $1`, ключ ідемпотентності в `PlaceOrderService` | `replay-status=201`, `replay-header=true`, `replay-same-order=1`; `demo:race`: 50 паралельних checkout на 10 одиниць, продано 10, від'ємного залишку 0 |
+| 5. Збереження | замовлення, рядки, задача і подія outbox пишуться в одній транзакції PostgreSQL, схема під міграціями TypeORM | `npm run migrate:show`; дані в томі `postgres-data` переживають `docker compose down` і `up` |
+| 6. Фонова обробка | `relay` публікує outbox у RabbitMQ з підтвердженням, `consumer` видає чек з дедупом за `message_id` | `receipt-first-status=404`, потім `receipt-status=200` за `receipt-seconds` |
+| 7. Повторне читання | `GET /wallet/top-ups/{id}`, `GET /orders/{id}/receipt` і `GET /orders/{id}` | `top-up-status-before=pending`, `top-up-status-after=succeeded`, `receipt-total-matches=1`, `final-status=paid` |
+| 8. Логи й моніторинг | pino з `trace_id` і `layer`, trace context іде з запиту в outbox, з outbox у заголовок повідомлення і в споживача | `contour-trace-id` знаходить усі рядки контуру в логах api, relay і consumer; `trace-services=marketplace-api,marketplace-consumer,marketplace-relay` у Jaeger; `prometheus-orders-created` > 0 |
+| 9. Автотест | `test/e2e/orders.e2e.spec.ts`, кейс `should pass the whole order contour from the request to the receipt issued by the consumer`; `test/e2e/wallet.e2e.spec.ts` для поповнення і вебхука | `npm run test:e2e` |
+| 10. Розгорнуте середовище | Pulumi-програма `infra/index.ts` викочує api, relay і consumer у kind; конвеєр проганяє `demo:contour` і `demo:webhook` проти кластера після `demo:rollout` | ключі `contour=pass` і `webhook=pass` у `deploy.txt` артефакту `pipeline-evidence` |
+
+Вивід `demo:contour` на локальному стеку з однієї команди лежить у `evidence/contour.txt`, рядки логів цього прогону за його `trace_id` лежать у `evidence/contour-logs.txt`. Скріншот того самого трейса в Jaeger — `evidence/contour-trace.jpg`: `outbox.relay publish` сервісу `marketplace-relay` і `order.placed consume` сервісу `marketplace-consumer` стоять дочірніми спанами під `POST /orders`. Дашборд RED для Grafana збережено файлом `observability/grafana/dashboards/marketplace-red.json`, маршрути контуру `/orders`, `/orders/:id` і `/orders/:id/receipt` видно на ньому окремими серіями.
+
+Прогони конвеєра:
+- зелений `pr` на PR #18: https://github.com/Ok-Trygub/one-marketplace/actions/runs/46425936623
+- зелений `deploy` у main, викочування в kind у раннері: https://github.com/Ok-Trygub/one-marketplace/actions/runs/46427314289
+- teardown AWS-стека з шістьма нулями: https://github.com/Ok-Trygub/one-marketplace/actions/runs/45804755994
+
+### Край системи: вебхук платіжного провайдера
+
+Поповнення гаманця йде через зовнішнього провайдера. `POST /wallet/top-ups` з `Idempotency-Key` створює намір і заморожує суму. Провайдер підтверджує оплату на `POST /webhooks/payments`.
+
+- Підпис: `Payment-Signature: t=<секунди>,v1=<hex>`, де `v1` — HMAC-SHA256 ключем `PAYMENT_WEBHOOK_SECRET` над рядком `<t>.` і сирими байтами тіла. Сирі байти зберігає `json({ verify })` до розбору JSON, тому той самий JSON з іншими пробілами не проходить. Порівняння через `timingSafeEqual`, вікно часу 300 с у обидва боки. Будь-яка невдача дає 401 у `application/problem+json`.
+- Дедуп: `event_id` — первинний ключ `payment_webhook_events`, рядок пишеться в тій самій транзакції, що й зарахування. Повтор тієї ж події, також десять одночасних, дає 200 з `Webhook-Duplicate: true` і не зараховує вдруге.
+- Звірка суми: сума з події порівнюється із замороженою в `wallet_top_ups`. Розбіжність дає 422, баланс і статус наміру не змінюються.
+
+`npm run demo:webhook` на запущеному сервісі:
+
+```
+tampered-body-status=401
+foreign-secret-status=401
+stale-timestamp-status=401
+first-delivery-status=200
+first-delivery-outcome=credited
+repeat-deliveries=5
+repeat-duplicates=5
+balance-delta=12345
+frozen-amount=12345
+amount-mismatch-status=422
+balance-delta-after-mismatch=0
+settled-top-up-status=succeeded
+mismatched-top-up-status=pending
+webhook=pass
+```
+
+### Запуск
+
+Одна команда піднімає все, що потрібно головному контуру: PostgreSQL з томом, PgBouncer, RabbitMQ, обидва Redis, сховище, одноразові `migrate` і `seed`, `api`, `relay` і `consumer`. Образ застосунку збирається з `docker/Dockerfile`: multi-stage, distroless без shell, користувач 65532, токен збірки приходить BuildKit-секретом і не лишається в шарах.
+
+Без доступу до сховища, з чистого клону:
+
+```bash
+eval "$(node scripts/dev-secrets.mjs)"
+docker compose up -d --wait
+npm run demo:contour
+npm run demo:webhook
+```
+
+`scripts/dev-secrets.mjs` при першому виклику генерує пару ключів JWT, pepper і секрет вебхука, зберігає їх у `.secrets/local.env` з правами 600 і друкує як `export`. Каталог `.secrets/` у `.gitignore`, тому в репозиторії цих значень немає, а повторний виклик у новій оболонці дає ті самі значення, що вже має запущений стек. `demo:contour` і `demo:webhook` написані на вбудованих модулях Node, тому для них не потрібен `npm ci`.
+
+Зі сховищем секретів значення дає Infisical:
+
+```bash
+NPM_TOKEN=local-build bash scripts/with-secrets.sh dev docker compose up -d --wait
+npm run demo:contour
+```
+
+Тести і решта демо:
+
+```bash
+npm ci
+npm run test:unit
+npm run test:integration && npm run test:integration
+npm run test:e2e
+npm run test:contract
+```
+
+Застосунок перевіряє конфіг схемою Zod на старті. Зламаний конфіг зупиняє процес з кодом 1 і називає змінну:
+
+```bash
+env -u PAYMENT_WEBHOOK_SECRET node dist/src/server.js; echo "exit=$?"
+```
+
+Процес пише один JSON-рядок рівня `error`, у ньому `err.message` = `Invalid environment configuration: PAYMENT_WEBHOOK_SECRET: Invalid input: expected string, received undefined`, і виходить з `exit=1`. Закороткий секрет дає `Too small: expected string to have >=32 characters` для тієї ж змінної.
+
+Тести:
+
+| Набір | Що перевіряє | Проти чого |
+|---|---|---|
+| `test:unit` | підпис вебхука і звірку суми окремо від HTTP | чисті функції |
+| `test:integration` | checkout під конкуренцією, outbox, relay, споживача, репозиторії; два прогони поспіль зелені | PostgreSQL і RabbitMQ у testcontainers |
+| `test:e2e` | весь контур замовлення до чека, гаманець і вебхук, realtime, 401 і 403 | застосунок Nest через supertest, справжні БД і брокер |
+| `test:contract` | Pact-контракт споживача | Pact mock-сервер |
+| `verify:provider` | верифікація провайдера за контрактом із брокера, далі can-i-deploy | Pact broker, застосунок на справжній БД |
+
+### Докази за блоками оцінювання
+
+Кожен рядок — властивість з розділу 11 ТЗ, команда з колонки «чим показати» і результат мого прогону 2026-11-30 на цьому коміті. Команди демо запускаються після `eval "$(node scripts/dev-secrets.mjs)"` і змінних підключення з `## Grading`; демо ДЗ 14 і ДЗ 15 — після `docker compose stop api relay consumer`, бо вони самі запускають relay і споживача.
+
+| Рядок | Команда | Результат |
+|---|---|---|
+| 11.1 домен, trade-offs, журнал | `### Архітектурна записка` | 8 питань перевірки домену, усі «так»; 8 trade-offs у формі «обрала X, бо Y, інакше Z»; журнал з 2026-08-28 до 2026-11-30 |
+| 11.1 шари | `evidence/contour-logs.txt` | один `trace_id`, поле `layer`: `http`, `orders.controller`, `orders.service`, `orders.repo`, `outbox.relay`, `orders.consumer`; `demo:logs`: `layers=4` |
+| 11.1 конфіг падає на старті | `env -u PAYMENT_WEBHOOK_SECRET node dist/src/server.js` | `exit=1`, у виводі `PAYMENT_WEBHOOK_SECRET` |
+| 11.1 документація | `### Схема`, `openapi/openapi.yaml`, `### Запуск` | Mermaid-схема, OpenAPI 3.0.3, runbook запуску |
+| 11.1 OWASP, додатково | `### OWASP Top 10:2025` | 10 категорій |
+| 11.2 контур | `npm run demo:contour` | `top-up-status-before=pending`, `top-up-status-after=succeeded`, `create-status=201`, `receipt-status=200`, `final-status=paid`, `contour=pass` |
+| 11.2 конкуренція | `npm run demo:race` | `attempts: 50`, `succeeded: 10`, `final stock: 0`, `rows with negative stock: 0`, exit 0; захист — `UPDATE products SET stock = stock - $1 WHERE id = $2 AND stock >= $1` у `src/services/checkout.service.ts` |
+| 11.2 контракт | `npx @redocly/cli lint openapi/openapi.yaml`; `npm run test:contract` | exit 0; Pact 2 з 2. `GET /orders` і `GET /products` віддають `next_cursor`, курсор перевіряє e2e-кейс `should page orders with an opaque cursor and refuse a forged cursor with 400`; запит без `Idempotency-Key` дає 400 у `application/problem+json`, кейс `should refuse an order without Idempotency-Key with 400 in problem+json` |
+| 11.2 повтор без другого ефекту | `npm run demo:outbox`; `npm run demo:webhook` | `requests=2 replays=1 orders=1 outbox=1 effect=1`; друга оплата того самого поповнення з новим id події: `second-event-same-top-up-outcome=already_settled`, `balance-delta-after-second-event=0` |
+| 11.3 дані, схема, міграції, seed | `npm run migrate:revert && npm run migrate:revert && npm run migrate`; `npm run seed` двічі | обидва відкати і повтор зелені; після двох seed 62 користувачі і 9 товарів, як і до; дані пережили `docker compose down` і `up` |
+| 11.3 продуктивність | `npm run demo:nplus1` | naive 9 запитів на N=3 і 20 на N=7, `relations` 1 і 1 |
+| 11.3 пулер і бекап | `bash scripts/restore-drill.sh`; `SHOW POOLS` | `MATCH`; `pool_mode = transaction`; RTO до 1 хвилини, RPO до 24 годин, `RESTORE-DRILL.md` |
+| 11.3 кеш | `npm run demo:cache` | `concurrent=50 db-calls=1 db-calls-warm=0 cache-lru=1` |
+| 11.3 файли | `npm run demo:upload`; `npm run demo:cdn` | `put-offline=200`; `direct=403` |
+| 11.4 автентифікація | `npm run demo:reuse` | `r1-reuse=401 r2-after-reuse=401 family-revoked=2`, у лозі `refresh token reuse detected ... family revoked`; `algorithms: ['ES256']` у `src/auth/auth.module.ts` |
+| 11.4 авторизація | `npm run demo:rbac`; `node scripts/realtime-demo.mjs` | `anon=401 own=200 foreign=403 role-denied=403 tampered=401`; `A_RECEIVED=1 B_RECEIVED=0` |
+| 11.4 валідація | `demo:contour` | `invalid-body-status=400`, `application/problem+json` |
+| 11.4 секрети | `git check-ignore -v .env .secrets/local.env .npm_token`; `npm run demo:image` | усі три ігноруються; `token-in-history=0 token-in-config=0 token-in-layers=0` |
+| 11.4 край | `npm run demo:ratelimit`; `npm run demo:webhook` | `status=429 retry-after-seconds=10`; `accepted=1 rejected-signature=3 amount-mismatch=1 duplicates=1` |
+| 11.4 сховище і ротація, додатково | `bash scripts/with-secrets.sh dev printenv PAYMENT_WEBHOOK_SECRET` і те саме з `prod`; лог старту | різні значення, коли в Infisical для `prod` задано власні значення, а не копії `dev`; на старті `[config] <змінна> fp=<12 hex>` для `JWT_PRIVATE_KEY`, `REFRESH_TOKEN_PEPPER`, `PAYMENT_WEBHOOK_SECRET`, `STORAGE_SECRET_KEY`, після ротації змінюється лише відбиток ротованої змінної |
+| 11.5 фон | `demo:contour` | `receipt-first-status=404`, потім `receipt-status=200` |
+| 11.5 доставка | `npm run demo:crash-write`; `demo:crash-relay`; `demo:duplicate`; `demo:publish` | `write-failed=1 outbox=0 deliveries=0`; `deliveries=2 effect=1`; `deliveries=2 effect=1 skipped=1`; `prefetch=10` |
+| 11.5 конкурентна обробка | `npm run demo:workers`; `demo:dlq` | `оброблено двічі: 0`; `work=0 dlq=1 dlq-reason=rejected` |
+| 11.5 realtime | `node scripts/realtime-demo.mjs`, `--same-room` | `A_RECEIVED=1 B_RECEIVED=0`; `B_RECEIVED=1` |
+| 11.6 локальний запуск | чиста копія, порожнє оточення: `eval "$(node scripts/dev-secrets.mjs)"; docker compose up -d --wait` | `compose-exit=0`, `contour=pass`, `webhook=pass`; сервіси чекають `service_healthy` і `service_completed_successfully` |
+| 11.6 образ | `npm run demo:image`; `demo:gates` | `stages=2 shell-inside=0 runtime-uid=65532 token-in-layers=0`; `scan-ok=0 scan-broken=1` |
+| 11.6 розгортання кодом | `npm run up`, `demo:rollout`, `demo:pdb` у kind | api 2 з 2, relay 1 з 1, consumer 1 з 1; `requests=6029 ok=6029 failed=0`; `evict-1=201 evict-2=429`; контур і вебхук проти кластера `pass` |
+| 11.6 поза локальною машиною | прогін `deploy` у main | https://github.com/Ok-Trygub/one-marketplace/actions/runs/46427314289; teardown із шістьма нулями: https://github.com/Ok-Trygub/one-marketplace/actions/runs/45804755994 |
+| 11.7 health-check | `curl /healthz`, `curl /readyz`, потім SIGTERM | 200 і 200; після SIGTERM `healthz=200 readyz=503` |
+| 11.7 логи | `npm run demo:logs` | `distinct-trace-ids=1 burst-uneven=0 secret-in-logs=0` |
+| 11.7 моніторинг | `npm run demo:trace`; `demo:contour` з `TRACE_API_URL` і `PROMETHEUS_URL` | `trace-matches-log=1 server-span-route=1`; `trace-services=marketplace-api,marketplace-consumer,marketplace-relay`; дашборд `observability/grafana/dashboards/marketplace-red.json` |
+| 11.7 тести | `npm run test:integration && npm run test:integration`; `test:e2e`; `test:unit` | 24 з 24 двічі; 33 з 33; 11 з 11 |
+| 11.7 pipeline | прогін `pr`; `npm run demo:gates` | https://github.com/Ok-Trygub/one-marketplace/actions/runs/46425936623; `types-broken=2 contract-broken=1 arch-broken=1 scan-broken=1` при `-ok=0` |
+
+### Архітектурна записка
+
+**Домен.** Маркетплейс з трьома ролями: покупець, продавець, адміністратор. Основна сутність — замовлення. Воно народжується в checkout, який конкурує за склад і баланс, далі живе в станах `pending`, `paid`, `cancelled` і породжує подію `order.placed`, з якої фоновий споживач видає чек. Гроші заходять у систему лише через підписаний вебхук провайдера.
+
+**Перевірка домену.**
+
+| Питання | Відповідь для цього домену |
+|---|---|
+| Чи є в сутності стан, а не лише CRUD | так: `pending`, `paid`, `cancelled` з дозволеними переходами в `OrderStatusService`, намір поповнення `pending` → `succeeded` |
+| Чи є незворотна або обмежена операція | так: checkout списує склад і баланс, зарахування вебхука збільшує баланс |
+| Чи є конкуренція за спільний ресурс | так: останні одиниці товару і баланс покупця, `demo:race` дає 50 запитів на 10 одиниць |
+| Чи є повтор того самого запиту | так: `Idempotency-Key` на замовленні, поповненні й товарі, `event_id` на вебхуку, `message_id` у споживача |
+| Чи є асинхронна частина | так: outbox → relay → RabbitMQ → споживач → чек |
+| Чи є зовнішня система, якій не можна вірити | так: платіжний провайдер, перевіряється підпис, дедуп і сума |
+| Чи потрібні різні права | так: роль перевіряє гард, власність перевіряє запит |
+| Чи потрібен результат наживо | так: статус замовлення через WebSocket і SSE лише власнику |
+
+**Trade-offs.**
+
+- Обрала атомарний `UPDATE ... WHERE stock >= $1 RETURNING` замість `SELECT ... FOR UPDATE`, бо перевірка, зміна і блокування рядка стають одним оператором. Інакше коштувало б зайвого round trip і довшого утримання блокування під 50 паралельними checkout.
+- Обрала transactional outbox замість публікації в брокер після коміту, бо подія і замовлення комітяться разом. Інакше падіння процесу між комітом і публікацією губило б подію, а повтор публікації до коміту давав би подію про замовлення, якого немає.
+- Обрала ідемпотентність у БД з унікальним індексом замість Map у пам'яті, бо ключ має пережити рестарт і другий інстанс. Інакше повтор після рестарту створив би друге замовлення або другий товар. Так і було з `POST /products` до курсової, Map замінено таблицею `idempotency_keys`.
+- Обрала HMAC над сирими байтами вебхука замість підпису над розібраним JSON, бо JSON.parse і JSON.stringify не зберігають байти. Інакше підпис або ламався б на чесних запитах, або приймав би змінене тіло з іншим порядком полів.
+- Обрала PgBouncer у transaction mode замість прямих з'єднань, бо кілька процесів і реплік ділять обмежену кількість з'єднань PostgreSQL. Інакше коштувало б усього, що живе довше за транзакцію: налаштувань сесії, іменованих prepared statements, advisory-блокувань. Тому вся робота йде всередині `dataSource.transaction`, а PgBouncer тримає `max_prepared_statements` і `server_reset_query = DISCARD ALL`.
+- Обрала ES256 access-токени на 10 хвилин з ротацією refresh і відкликанням сім'ї при повторі замість довгих сесійних токенів, бо вкрадений токен має скінченне життя. Інакше коштувало б Redis-denylist на кожен запит, тому при недоступному Redis запит отримує 503, а не пропуск.
+- Обрала distroless-образ і kind з Pulumi замість образу з shell і ручного `kubectl apply`, бо в образі немає чим скористатися після проникнення, а стан кластера описаний кодом. Інакше коштувало б healthcheck без shell, тому перевірка в compose йде через `/nodejs/bin/node`.
+- Обрала власний гейт OIDC з перевіркою підпису по `jwks_uri` замість хмарної ролі, бо платного акаунта немає. Інакше коштувало б картки й ризику рахунку, як показав AWS-стек, знесений teardown-прогоном.
+
+**Журнал рішень.**
+
+| Дата | Що змінилось | Чому |
+|---|---|---|
+| 2026-08-28 | NestJS-заготовка, контролери, сервіси | старт курсового |
+| 2026-09-02 | конфіг через Zod, падіння на старті | зламаний конфіг має зупиняти процес, а не жити до першого запиту |
+| 2026-09-10 | PostgreSQL, таблиці, індекси | дані мають переживати рестарт, запити каталогу мають іти по індексах |
+| 2026-09-16 | TypeORM, міграції, гроші в цілих центах | `numeric` приходив рядком і ламав арифметику |
+| 2026-09-18 | транзакційний checkout, воркери на `SKIP LOCKED`, повтор на `40001` і `40P01` | без цього 50 паралельних checkout продавали більше, ніж є на складі |
+| 2026-09-22 | PgBouncer, `backup.sh`, restore-drill | бекап без доведеного відновлення нічого не гарантує |
+| 2026-09-24 | testcontainers, e2e, Pact і can-i-deploy | моки БД не ловлять помилок SQL, а зміну контракту має ловити машина |
+| 2026-10-05 | realtime через WebSocket і SSE | власник має бачити статус без опитування |
+| 2026-10-08 | RabbitMQ з DLX і ідемпотентним споживачем | важка робота після checkout не має тримати HTTP-запит |
+| 2026-10-21 | outbox, inbox, ключ ідемпотентності замовлення в БД | публікація після коміту губила події, Map губила ключі |
+| 2026-10-23 | Redis: кеш, single-flight, ліміти, BullMQ | каталог під навантаженням бив по БД, край не мав ліміту |
+| 2026-11-02 | JWT з ротацією refresh і відкликанням сім'ї | сесійні токени жили довше, ніж потрібно |
+| 2026-11-05 | файли напряму в S3-сумісне сховище | файли через API тримали з'єднання і пам'ять |
+| 2026-11 | distroless, kind, Pulumi, викочування з failed=0 | розгортання має бути кодом і переживати оновлення під навантаженням |
+| 2026-11 | pino з trace_id, RED-метрики, OpenTelemetry, дашборд файлом | без корелятора неможливо зібрати один запит з логів |
+| 2026-11 | AWS-стек на LocalStack з teardown у CI | інфраструктура, яку не знесли, коштує грошей |
+| 2026-11 | конвеєр з чотирма двобічними гейтами, OIDC, promote за digest | гейт, який не вміє сказати «ні», лише звіт |
+| 2026-11-30 | вебхук провайдера для гаманця, чек через API, trace context через outbox, повний стек у compose, relay і consumer у кластері | контур мав пройти від запиту до фонового результату і бути видимим у логах і трейсах як один сценарій |
+| 2026-11-30 | справжня курсорна пагінація `GET /orders` і `GET /products`, ідемпотентність товарів у БД, відбитки секретів на старті, `scripts/dev-secrets.mjs` | `next_cursor` завжди був `null`, Map не переживала рестарт, ротацію треба показувати без розкриття значення, запуск з чистого клону не мав вимагати ручної генерації ключів |
+
+### Блоки: шлях курсу чи власний
+
+| Блок | Реалізовано | Шлях | Чим замінено і чому |
+|---|---|---|---|
+| Архітектурна записка, ДЗ 0 | так | курсу | |
+| Docker, ДЗ 2 | так | курсу | |
+| API і OpenAPI, ДЗ 6 | так | курсу | спека `openapi/openapi.yaml`, валідатор запитів, oasdiff у конвеєрі |
+| Конфігурація і секрети, ДЗ 7 | так | курсу | Infisical, `scripts/with-secrets.sh` |
+| PostgreSQL, ДЗ 8 | так | курсу | |
+| ORM, ДЗ 9 | так | курсу | TypeORM |
+| Транзакції, ДЗ 10 | так | курсу | |
+| Pooling, бекапи, ДЗ 11 | так | курсу | PgBouncer, `backup.sh`, restore-drill |
+| Тестування, ДЗ 12 | так | курсу | testcontainers, supertest, Pact |
+| Realtime, ДЗ 13 | так | курсу | WebSocket і SSE |
+| RabbitMQ, ДЗ 14 | так | курсу | |
+| Saga, outbox, idempotency, ДЗ 15 | так | курсу і власний | outbox, inbox і ключі в БД як у курсі; платіжний вебхук закриває поповнення гаманця, а не оплату замовлення, бо checkout платить з балансу і ця модель вже доведена `demo:race` |
+| Redis, ДЗ 16 | так | курсу | ioredis, BullMQ |
+| Автентифікація й авторизація, ДЗ 17 | так | курсу | `@nestjs/jwt` з ES256 |
+| Файли, ДЗ 18 | так | курсу | S3 API на versitygw замість MinIO, бо образів MinIO більше немає в Docker Hub, властивість та сама: presigned URL, multipart, приватний бакет |
+| Docker Advanced і Kubernetes, ДЗ 19 | так | курсу | Pulumi, kind |
+| Observability, ДЗ 20 | так | курсу | pino, prom-client, OpenTelemetry, Jaeger, Grafana |
+| AWS Core, ДЗ 21 | так | запасна смуга | LocalStack замість AWS, бо без платіжної картки |
+| CI/CD, ДЗ 22 | так | курсу і власний | хмарний OIDC замінено власним гейтом з перевіркою підпису, бо хмарного акаунта немає |
+
+### Змінні оточення
+
+| Змінна | Джерело | Навіщо |
+|---|---|---|
+| `PORT` | compose, Pulumi-програма | порт HTTP |
+| `DATABASE_URL` | сховище | PgBouncer з паролем; у compose збирається з `DB_PASSWORD` |
+| `DB_URL`, `DB_PASSWORD_FILE` | `.env` розробника і файл `secrets/db_password` поза git | старий шлях без `DATABASE_URL` |
+| `DB_PASSWORD` | сховище | пароль БД для compose і скриптів міграцій |
+| `BROKER_URL` | сховище | RabbitMQ |
+| `REDIS_URL` | сховище | Redis кешу |
+| `REDIS_QUEUE_URL` | сховище | Redis denylist і BullMQ |
+| `JWT_PRIVATE_KEY`, `JWT_PUBLIC_KEY`, `JWT_KID` | сховище | підпис і перевірка access-токенів |
+| `JWT_PREVIOUS_KID`, `JWT_PREVIOUS_PUBLIC_KEY` | сховище, лише під час ротації ключа | перевірка токенів, підписаних попереднім ключем |
+| `REFRESH_TOKEN_PEPPER` | сховище | HMAC refresh-токенів |
+| `PAYMENT_WEBHOOK_SECRET` | сховище | HMAC вебхука провайдера, не коротше 32 символів |
+| `STORAGE_ENDPOINT`, `STORAGE_REGION`, `STORAGE_ACCESS_KEY`, `STORAGE_SECRET_KEY`, `STORAGE_BUCKET` | сховище | об'єктне сховище |
+| `LOG_LEVEL`, `TIMEOUT_MS`, `STARTUP_DELAY_MS`, `SHUTDOWN_DRAIN_MS` | значення за замовчуванням у схемі, Pulumi-програма | рівень логів, таймаут пулу, затримка готовності, вікно дренажу |
+| `OTEL_SERVICE_NAME` | compose, Pulumi-програма | ім'я сервісу в трейсах і логах: api, relay, consumer |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | сховище; у compose з `COMPOSE_OTLP_ENDPOINT` | куди відправляти спани |
+| `NPM_TOKEN` | оточення збірки | BuildKit-секрет образу, у шари не потрапляє |
+
+Значення в `docker-compose.yml` для PostgreSQL, RabbitMQ і сховища — локальні початкові паролі стенда розробника. `rotate.sh` змінює пароль БД на живій системі, див. `### Password rotation`. Ключ підпису JWT ротується через пару `JWT_PREVIOUS_KID` і `JWT_PREVIOUS_PUBLIC_KEY`: новий ключ підписує, старий ще перевіряє, поки не спливуть видані ним токени.
+
+### OWASP Top 10:2025
+
+| Категорія | Застосовна | Що зроблено або чому не робимо |
+|---|---|---|
+| A01 Broken Access Control | так | роль перевіряє `RolesGuard`, власність замовлення, чека й поповнення перевіряє запит, realtime віддає подію лише власнику; e2e перевіряють 401 і 403 |
+| A02 Security Misconfiguration | так | конфіг перевіряється схемою на старті, distroless без shell, процес не від root, у кластері `allowPrivilegeEscalation: false` |
+| A03 Software Supply Chain Failures | так | `npm ci` з lock-файлом, екшени запінені за SHA, образ сканується trivy з порогом, деплоїться той самий digest, що зібрано |
+| A04 Cryptographic Failures | так | ES256 для токенів, refresh зберігається HMAC-хешем з pepper, паролі через scrypt, порівняння підписів через `timingSafeEqual` |
+| A05 Injection | так | SQL лише з параметрами, тіла запитів проходять OpenAPI-валідацію з `additionalProperties: false` |
+| A06 Insecure Design | так | незворотні операції ідемпотентні, сума вебхука звіряється із замороженою, ліміт запитів зі спільним сховищем |
+| A07 Authentication Failures | так | короткий access-токен, ротація refresh, відкликання сім'ї при повторі, logout через denylist |
+| A08 Software or Data Integrity Failures | так | вебхук приймається лише з підписом над сирим тілом і в межах вікна часу, події дедуплікуються |
+| A09 Security Logging and Alerting Failures | частково | структурні логи з trace_id, токени й паролі редагуються; алертингу немає, бо немає чергового, який би на нього реагував |
+| A10 Mishandling of Exceptional Conditions | так | усі помилки віддаються в `application/problem+json` без стеку, при недоступному Redis запит отримує 503, а не пропуск, relay переживає тимчасову помилку БД |
+
 ## Configuration
 
 | Variable | Source | Purpose |
@@ -663,9 +950,10 @@ bash scripts/with-secrets.sh dev node -e 'const c=require("node:crypto");const p
 | `STORAGE_ACCESS_KEY` | сховище (#11) | object storage access key, goes into the K8s Secret |
 | `STORAGE_SECRET_KEY` | сховище (#11) | object storage secret, goes into the K8s Secret |
 | `STORAGE_BUCKET` | сховище (#11) | bucket name, goes into the K8s Secret |
+| `PAYMENT_WEBHOOK_SECRET` | сховище (#11) | HMAC key of the payment provider webhook, goes into the K8s Secret |
 | `PULUMI_CONFIG_PASSPHRASE` | сховище (#11) | encryption key of the Pulumi state |
 
-The program in `infra/` checks these variables before it touches the cluster and fails with their names if any is missing. It creates the namespace `marketplace`, the Secret `marketplace-api-env`, and the Deployment, Service, PodDisruptionBudget and HorizontalPodAutoscaler named `marketplace-api`. Pods reach the Compose services by name: `npm run cluster:up` attaches `pgbouncer`, `rabbitmq`, `redis-cache`, `redis-queue` and `storage` to the `kind` network, and the program rewrites `127.0.0.1:<port>` in the values by the `dependencies` map in `infra/Pulumi.dev.yaml`.
+The program in `infra/` checks these variables before it touches the cluster and fails with their names if any is missing. It creates the namespace `marketplace`, the Secret `marketplace-api-env`, and the Deployment, Service, PodDisruptionBudget and HorizontalPodAutoscaler named `marketplace-api`. The same image runs the Deployments `marketplace-relay` and `marketplace-consumer` with `dist/src/relay.js` and `dist/src/consumer.js` as arguments, one replica each, so the background part of the main contour also runs in the cluster. Pods reach the Compose services by name: `npm run cluster:up` attaches `pgbouncer`, `rabbitmq`, `redis-cache`, `redis-queue` and `storage` to the `kind` network, and the program rewrites `127.0.0.1:<port>` in the values by the `dependencies` map in `infra/Pulumi.dev.yaml`.
 
 **Cluster:** kind 0.33.0, one node, Docker Desktop with 3.8 GiB of memory; the node with two API pods takes about 1.15 GiB, the Compose services about 0.4 GiB.
 
@@ -814,7 +1102,7 @@ deploy.yml
 | `build` | єдина збірка образу через `scripts/ci-build.sh`, push у GHCR з тегом `github.sha`, digest у `outputs`; скрипт сам дописує рядок у `build.log` на кожен свій виклик | помилка збірки |
 | `scan` | сходинка 4, `npm run scan` з #28 по образу за digest, `SCAN_MAX=20` | `gate=fail` |
 | `oidc` | просить ID-токен GitHub, перевіряє підпис по `jwks_uri` і `oidc/policy.json` | `policy-allow=0` |
-| `deploy` | kind у раннері, `pulumi preview --json`, гейт вартості, `pulumi up` з digest, `demo:rollout` | `gate=fail` без лейбла, `failed≠0`, секрет у маніфесті |
+| `deploy` | kind у раннері, `pulumi preview --json`, гейт вартості, `pulumi up` з digest для api, relay і consumer, `demo:rollout`, потім `demo:contour` і `demo:webhook` проти кластера | `gate=fail` без лейбла, `failed≠0`, секрет у маніфесті, `contour=fail`, `webhook=fail` |
 | `evidence` | збирає артефакт `pipeline-evidence`, `if: always()` | не гейт, лише звіт |
 
 Сходинка 3 перевіряє правила з `.dependency-cruiser.cjs`: контролери й гейтвеї імпортує лише `app.module.ts`, `entities` не залежать від інших шарів, `observability` не знає домену, продакшн-код не імпортує `src/demo`. Тобто модулі не лізуть один в одного.
@@ -865,6 +1153,7 @@ deploy.yml
 | `STORAGE_ACCESS_KEY` | сховище #11 | ключ обʼєктного сховища |
 | `STORAGE_SECRET_KEY` | сховище #11 | секрет обʼєктного сховища |
 | `STORAGE_BUCKET` | сховище #11 | бакет |
+| `PAYMENT_WEBHOOK_SECRET` | сховище #11 | HMAC вебхука провайдера |
 | `PULUMI_CONFIG_PASSPHRASE` | сховище #11 | шифрування стану Pulumi |
 
 ### Межа маскування
@@ -880,14 +1169,13 @@ GitHub замінює на `***` лише точне входження знач
 | vCPU | $0,04656 за vCPU-годину |
 | памʼять | $0,00511 за GB-годину |
 
-Поточний план: 2 репліки по 100m CPU і 128Mi, тобто $7,73 на місяць, це `COST_BASELINE_USD` у воркфлоу. Гейт реагує на зміну, а не на суму: бюджет = baseline + більше з $10 і 20 %, зараз $17,73. `COST_BUDGET_USD` задає бюджет напряму. Вердикт друкується рядком `gate=pass` або `gate=fail`, на `fail` код виходу 1. Обхід — лейбл на pull request:
+Поточний план: api 2 репліки по 100m CPU і 128Mi, relay і consumer по 1 репліці з 50m CPU і 128Mi, разом $12,06 на місяць, це `COST_BASELINE_USD` у воркфлоу. До появи relay і consumer у кластері план був $7,73, різниця $4,33 менша за поріг $10, тому гейт її пропустив. Гейт реагує на зміну, а не на суму: бюджет = baseline + більше з $10 і 20 %, зараз $22,06. `COST_BUDGET_USD` задає бюджет напряму. Вердикт друкується рядком `gate=pass` або `gate=fail`, на `fail` код виходу 1. Обхід — лейбл на pull request:
 
 cost-gate-bypass-label: cost-approved
 
 ## Grading
 
 ```bash
-docker compose up -d --wait
 export GRAFANA_ADMIN_PASSWORD=grader-grafana
 docker compose -f observability/docker-compose.yml up -d --wait
 export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:22918
@@ -916,8 +1204,16 @@ export STORAGE_REGION=us-east-1
 export STORAGE_ACCESS_KEY=app_user
 export STORAGE_SECRET_KEY=first-pass-storage
 export STORAGE_BUCKET=marketplace-files
+export PAYMENT_WEBHOOK_SECRET="$(openssl rand -base64 32)"
+export NPM_TOKEN=dummy-npm-token
+export COMPOSE_OTLP_ENDPOINT=http://host.docker.internal:22918
+docker compose up -d --wait
 npm ci
 npm run build
+npm run demo:contour; echo "exit=$?"
+npm run demo:webhook; echo "exit=$?"
+npm run test:unit
+docker compose stop api relay consumer
 npm run migrate
 npm run seed
 npm run demo:race

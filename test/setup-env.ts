@@ -21,4 +21,5 @@ if (!process.env.JWT_PRIVATE_KEY || !process.env.JWT_PUBLIC_KEY) {
 }
 
 process.env.JWT_KID ??= 'test'
+process.env.PAYMENT_WEBHOOK_SECRET ??= randomBytes(32).toString('base64')
 process.env.REFRESH_TOKEN_PEPPER ??= randomBytes(32).toString('base64')

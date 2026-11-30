@@ -4,6 +4,7 @@ import type { ChannelModel, ConfirmChannel } from 'amqplib'
 import { BROKER_CONNECTION } from './broker'
 import { EVENTS_EXCHANGE, ORDER_PLACED_ROUTING_KEY, assertEventsExchange } from './topology'
 import type { OrderPlacedEvent } from './order-placed.event'
+import { injectTrace } from '../observability/trace-propagation'
 
 export class UnroutableEventError extends Error {
     constructor(messageId: string) {
@@ -51,6 +52,7 @@ export class OrderPlacedPublisher implements OnModuleInit {
                 messageId,
                 type: event.type,
                 timestamp: Math.floor(Date.parse(event.occurredAt) / 1000),
+                headers: injectTrace(),
             },
         )
 

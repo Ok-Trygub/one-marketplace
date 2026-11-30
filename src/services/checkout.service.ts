@@ -4,6 +4,7 @@ import { OrderItem } from '../entities/order-item.entity'
 import { Job } from '../entities/job.entity'
 import { Outbox } from '../entities/outbox.entity'
 import { ORDER_AGGREGATE_TYPE, toOrderPlacedEvent } from '../messaging/order-placed.event'
+import { currentTraceParent } from '../observability/trace-propagation'
 
 export type CheckoutLine = {
     productId: string
@@ -154,6 +155,7 @@ export const checkout = async (
             aggregateId: order.id,
             type: event.type,
             payload: event,
+            traceParent: currentTraceParent(),
         })
 
         await hooks.afterOutboxWrite?.()

@@ -6,6 +6,7 @@ import request from 'supertest'
 import { connectBroker } from '../../src/messaging/broker'
 import { OrderPlacedPublisher } from '../../src/messaging/order-placed.publisher'
 import { relayBatch } from '../../src/messaging/outbox-relay'
+import { startConsumer } from '../../src/messaging/order-placed.consumer'
 import { ORDER_PLACED_QUEUE, assertTopology } from '../../src/messaging/topology'
 import { AppModule } from '../../src/app.module'
 import { configureApp } from '../../src/http/configure-app'
@@ -177,6 +178,121 @@ describe('orders (e2e)', () => {
         })
 
         await connection.close()
+    })
+
+    it('should pass the whole order contour from the request to the receipt issued by the consumer', async () => {
+        const connection = await connectBroker(broker.url)
+        const channel = await connection.createChannel()
+
+        await assertTopology(channel)
+        await channel.purgeQueue(ORDER_PLACED_QUEUE)
+        await channel.close()
+
+        const issued = new Promise<string>((resolve) => {
+            void startConsumer({
+                connection,
+                dataSource: database.dataSource,
+                onEffect: (event) => resolve(event.data.orderId),
+            })
+        })
+        const buyer = await insertUser(database.dataSource)
+        const product = await insertProduct(database.dataSource, { price: 149_900, stock: 3 })
+        const authorization = await bearer(app, buyer)
+
+        const created = await request(app.getHttpServer())
+            .post('/orders')
+            .set('Authorization', authorization)
+            .set('Idempotency-Key', 'e2e-contour')
+            .send({ items: [{ product_id: product.id, quantity: 2 }] })
+            .expect(201)
+
+        await request(app.getHttpServer())
+            .get(`/orders/${created.body.id}/receipt`)
+            .set('Authorization', authorization)
+            .expect(404)
+
+        await relayBatch(database.dataSource, app.get(OrderPlacedPublisher))
+
+        expect(await issued).toBe(created.body.id)
+
+        const receipt = await request(app.getHttpServer())
+            .get(`/orders/${created.body.id}/receipt`)
+            .set('Authorization', authorization)
+            .expect(200)
+
+        expect(receipt.body).toMatchObject({
+            order_id: created.body.id,
+            event_id: `order.placed:${created.body.id}`,
+            total_cents: 2 * 149_900,
+        })
+
+        const stranger = await insertUser(database.dataSource)
+
+        await request(app.getHttpServer())
+            .get(`/orders/${created.body.id}/receipt`)
+            .set('Authorization', await bearer(app, stranger))
+            .expect(403)
+
+        const order = await request(app.getHttpServer())
+            .get(`/orders/${created.body.id}`)
+            .set('Authorization', authorization)
+            .expect(200)
+
+        expect(order.body).toMatchObject({ id: created.body.id, status: 'paid', total_cents: 2 * 149_900 })
+
+        await connection.close()
+    })
+
+    it('should page orders with an opaque cursor and refuse a forged cursor with 400', async () => {
+        const buyer = await insertUser(database.dataSource)
+        const product = await insertProduct(database.dataSource, { stock: 10 })
+        const authorization = await bearer(app, buyer)
+        const created: string[] = []
+
+        for (const key of ['page-1', 'page-2', 'page-3']) {
+            const response = await request(app.getHttpServer())
+                .post('/orders')
+                .set('Authorization', authorization)
+                .set('Idempotency-Key', key)
+                .send({ items: [{ product_id: product.id, quantity: 1 }] })
+                .expect(201)
+
+            created.push(response.body.id)
+        }
+
+        const first = await request(app.getHttpServer()).get('/orders?limit=2').set('Authorization', authorization).expect(200)
+
+        expect(first.body.items.map((order: { id: string }) => order.id)).toEqual([created[2], created[1]])
+        expect(typeof first.body.next_cursor).toBe('string')
+
+        const second = await request(app.getHttpServer())
+            .get(`/orders?limit=2&cursor=${first.body.next_cursor}`)
+            .set('Authorization', authorization)
+            .expect(200)
+
+        expect(second.body.items.map((order: { id: string }) => order.id)).toEqual([created[0]])
+        expect(second.body.next_cursor).toBeNull()
+
+        const forged = await request(app.getHttpServer())
+            .get('/orders?cursor=not-a-cursor')
+            .set('Authorization', authorization)
+            .expect(400)
+
+        expect(forged.headers['content-type']).toContain('application/problem+json')
+    })
+
+    it('should refuse an order without Idempotency-Key with 400 in problem+json', async () => {
+        const buyer = await insertUser(database.dataSource)
+        const product = await insertProduct(database.dataSource)
+
+        const response = await request(app.getHttpServer())
+            .post('/orders')
+            .set('Authorization', await bearer(app, buyer))
+            .send({ items: [{ product_id: product.id, quantity: 1 }] })
+            .expect(400)
+
+        expect(response.headers['content-type']).toContain('application/problem+json')
+        expect(response.body.detail).toContain('idempotency-key')
     })
 
     it('should return 404 in problem+json for an unknown order', async () => {

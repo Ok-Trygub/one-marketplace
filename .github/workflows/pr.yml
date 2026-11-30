@@ -12,7 +12,7 @@ permissions:
 
 env:
   IMAGE_NAME: ghcr.io/ok-trygub/one-marketplace
-  COST_BASELINE_USD: "7.73"
+  COST_BASELINE_USD: "12.06"
   COST_BYPASS_LABEL: cost-approved
 
 jobs:

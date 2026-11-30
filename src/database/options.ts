@@ -10,6 +10,9 @@ import { Outbox } from '../entities/outbox.entity'
 import { ProcessedMessage } from '../entities/processed-message.entity'
 import { RefreshToken } from '../entities/refresh-token.entity'
 import { StoredFile } from '../entities/stored-file.entity'
+import { IdempotencyKey } from '../entities/idempotency-key.entity'
+import { WalletTopUp } from '../entities/wallet-top-up.entity'
+import { PaymentWebhookEvent } from '../entities/payment-webhook-event.entity'
 
 export type DatabaseConnection =
     | { url: string }
@@ -20,7 +23,7 @@ export const buildDataSourceOptions = (
 ): PostgresDataSourceOptions => ({
     type: 'postgres',
     ...connection,
-    entities: [User, Product, Order, OrderItem, Job, Receipt, Outbox, ProcessedMessage, RefreshToken, StoredFile],
+    entities: [User, Product, Order, OrderItem, Job, Receipt, Outbox, ProcessedMessage, RefreshToken, StoredFile, IdempotencyKey, WalletTopUp, PaymentWebhookEvent],
     migrations: [path.join(__dirname, '..', 'migrations', '*.js')],
     synchronize: false,
     uuidExtension: 'pgcrypto',

@@ -27,4 +27,7 @@ export class Outbox {
 
     @Column({ type: 'integer', default: 0 })
     attempts!: number
+
+    @Column({ type: 'text', name: 'trace_parent', nullable: true })
+    traceParent!: string | null
 }

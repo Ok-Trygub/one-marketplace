@@ -25,6 +25,14 @@ type CrashingConsumer = {
     crash: () => Promise<void>
 }
 
+const parseLogLine = (line: string): { msg?: string } | null => {
+    try {
+        return JSON.parse(line) as { msg?: string }
+    } catch {
+        return null
+    }
+}
+
 const startCrashingConsumer = async (): Promise<CrashingConsumer> => {
     const child = spawn(process.execPath, [path.join(__dirname, '..', 'consumer.js')], {
         env: { ...process.env, CONSUMER_ACK_DELAY_MS: String(ACK_DELAY_MS) },
@@ -42,11 +50,13 @@ const startCrashingConsumer = async (): Promise<CrashingConsumer> => {
     })
 
     createInterface({ input: child.stdout }).on('line', (line) => {
-        if (line.startsWith('consumer started')) {
+        const entry = parseLogLine(line)
+
+        if (entry?.msg === 'consumer started') {
             started()
         }
 
-        if (line.startsWith('effect ')) {
+        if (entry?.msg === 'receipt issued') {
             state.deliveries += 1
             effectSeen()
         }

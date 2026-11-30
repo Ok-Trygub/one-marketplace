@@ -27,10 +27,15 @@ import { FilesController } from './controllers/files.controller'
 import { ProbesController } from './controllers/probes.controller'
 import { Readiness } from './http/readiness'
 import { UploadsService } from './services/uploads.service'
+import { IdempotencyService } from './services/idempotency.service'
+import { WalletService } from './services/wallet.service'
+import { WalletController } from './controllers/wallet.controller'
+import { PaymentWebhooksController } from './controllers/payment-webhooks.controller'
+import { WebhookSignatureGuard } from './payments/webhook-signature.guard'
 
 @Module({
     imports: [AppConfigModule, DatabaseModule, MessagingModule, RedisModule, ProductCardsQueueModule, AuthModule, StorageModule],
-    controllers: [AuthController, HealthController, ProductsController, OrdersController, SessionsController, UploadsController, FilesController, ProbesController],
+    controllers: [AuthController, HealthController, ProductsController, OrdersController, SessionsController, UploadsController, FilesController, ProbesController, WalletController, PaymentWebhooksController],
     providers: [
         ProductsRepository,
         OrdersRepository,
@@ -44,6 +49,9 @@ import { UploadsService } from './services/uploads.service'
         ProductCardRefresher,
         OrdersGateway,
         UploadsService,
+        IdempotencyService,
+        WalletService,
+        WebhookSignatureGuard,
         Readiness,
     ],
 })

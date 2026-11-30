@@ -2,7 +2,9 @@ import type { DataSource } from 'typeorm'
 import { UnroutableEventError } from './order-placed.publisher'
 import type { OrderPlacedPublisher } from './order-placed.publisher'
 import type { OrderPlacedEvent } from './order-placed.event'
+import { SpanKind } from '@opentelemetry/api'
 import { layerLogger } from '../observability/logger'
+import { withRemoteSpan } from '../observability/trace-propagation'
 
 const log = layerLogger('outbox.relay')
 
@@ -16,6 +18,7 @@ export type OutboxRow = {
     aggregate_id: string
     type: string
     payload: OrderPlacedEvent
+    trace_parent: string | null
 }
 
 export type RelayOptions = {
@@ -37,7 +40,7 @@ export const relayBatch = async (
     for (let index = 0; index < limit; index += 1) {
         const outcome = await dataSource.transaction(async (manager): Promise<RelayOutcome> => {
             const [row] = await manager.query<OutboxRow[]>(
-                `SELECT id, aggregate_type, aggregate_id, type, payload
+                `SELECT id, aggregate_type, aggregate_id, type, payload, trace_parent
                  FROM outbox
                  WHERE published_at IS NULL
                    AND attempts < $1
@@ -53,7 +56,10 @@ export const relayBatch = async (
             }
 
             try {
-                await publisher.publish(row.payload, row.id)
+                await withRemoteSpan('outbox.relay publish', SpanKind.PRODUCER, { traceparent: row.trace_parent ?? undefined }, async () => {
+                    await publisher.publish(row.payload, row.id)
+                    log.info({ outboxId: row.id, orderId: row.aggregate_id, type: row.type }, 'outbox row published')
+                })
             } catch (error) {
                 if (!(error instanceof UnroutableEventError)) {
                     throw error

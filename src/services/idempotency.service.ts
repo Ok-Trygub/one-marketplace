@@ -1,13 +1,14 @@
-import { UnprocessableEntityException } from '@nestjs/common'
+import { Injectable, UnprocessableEntityException } from '@nestjs/common'
 import { createHash } from 'node:crypto'
+import { DataSource, QueryFailedError } from 'typeorm'
+import type { EntityManager } from 'typeorm'
+import { IdempotencyKey } from '../entities/idempotency-key.entity'
 
-type IdempotencyRecord<T> = {
-    fingerprint: string
+export type IdempotencyResult<T> = {
     response: T
     statusCode: number
+    replay: boolean
 }
-
-const records = new Map<string, IdempotencyRecord<unknown>>()
 
 const canonicalize = (value: unknown): string => {
     if (Array.isArray(value)) {
@@ -27,73 +28,71 @@ const canonicalize = (value: unknown): string => {
 }
 
 export const createFingerprint = (value: unknown): string => {
-    const canonicalJson = canonicalize(value)
-
-    return createHash('sha256')
-        .update(canonicalJson)
-        .digest('hex')
+    return createHash('sha256').update(canonicalize(value)).digest('hex')
 }
 
-export const getIdempotencyRecord = <T>(
-    key: string,
-): IdempotencyRecord<T> | undefined => {
-    return records.get(key) as IdempotencyRecord<T> | undefined
+const isKeyTaken = (error: unknown): boolean => {
+    if (!(error instanceof QueryFailedError)) {
+        return false
+    }
+
+    const driverError = error.driverError as { code?: string; table?: string }
+
+    return driverError.code === '23505' && driverError.table === 'idempotency_keys'
 }
 
-export const saveIdempotencyRecord = <T>(
-    key: string,
-    requestBody: unknown,
-    response: T,
-    statusCode: number,
-): void => {
-    records.set(key, {
-        fingerprint: createFingerprint(requestBody),
-        response,
-        statusCode,
-    })
-}
+@Injectable()
+export class IdempotencyService {
+    constructor(private readonly dataSource: DataSource) {}
 
-type IdempotencyResult<T> = {
-    response: T
-    statusCode: number
-    replay: boolean
-}
-
-export const handleIdempotency = async <T>(
-    key: string,
-    requestBody: unknown,
-    createResource: () => Promise<T>,
-): Promise<IdempotencyResult<T>> => {
-    const existingRecord = getIdempotencyRecord<T>(key)
-
-    if (existingRecord) {
+    async run<T extends object>(
+        scope: string,
+        key: string,
+        requestBody: unknown,
+        create: (manager: EntityManager) => Promise<T>,
+        statusCode = 201,
+    ): Promise<IdempotencyResult<T>> {
         const fingerprint = createFingerprint(requestBody)
+        const existing = await this.find<T>(scope, key, fingerprint)
 
-        if (existingRecord.fingerprint !== fingerprint) {
-            throw new UnprocessableEntityException(
-                'Idempotency-Key was already used with a different request body',
-            )
+        if (existing) {
+            return existing
         }
 
-        return {
-            response: existingRecord.response,
-            statusCode: existingRecord.statusCode,
-            replay: true,
+        try {
+            return await this.dataSource.transaction(async (manager) => {
+                const response = await create(manager)
+
+                await manager.insert(IdempotencyKey, { scope, key, fingerprint, statusCode, response })
+
+                return { response, statusCode, replay: false }
+            })
+        } catch (error) {
+            if (!isKeyTaken(error)) {
+                throw error
+            }
+
+            const winner = await this.find<T>(scope, key, fingerprint)
+
+            if (!winner) {
+                throw error
+            }
+
+            return winner
         }
     }
 
-    const resource = await createResource()
+    private async find<T extends object>(scope: string, key: string, fingerprint: string): Promise<IdempotencyResult<T> | null> {
+        const record = await this.dataSource.getRepository(IdempotencyKey).findOneBy({ scope, key })
 
-    saveIdempotencyRecord(
-        key,
-        requestBody,
-        resource,
-        201,
-    )
+        if (!record) {
+            return null
+        }
 
-    return {
-        response: resource,
-        statusCode: 201,
-        replay: false,
+        if (record.fingerprint !== fingerprint) {
+            throw new UnprocessableEntityException('Idempotency-Key was already used with a different request body')
+        }
+
+        return { response: record.response as T, statusCode: record.statusCode, replay: true }
     }
 }

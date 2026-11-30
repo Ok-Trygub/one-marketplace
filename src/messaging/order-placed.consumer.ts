@@ -3,6 +3,11 @@ import type { Channel, ChannelModel, ConsumeMessage } from 'amqplib'
 import type { DataSource } from 'typeorm'
 import { ORDER_PLACED_QUEUE, assertTopology } from './topology'
 import type { OrderPlacedEvent } from './order-placed.event'
+import { SpanKind } from '@opentelemetry/api'
+import { layerLogger } from '../observability/logger'
+import { withRemoteSpan } from '../observability/trace-propagation'
+
+const log = layerLogger('orders.consumer')
 
 export const PREFETCH = 10
 export const RECEIPTS_CONSUMER = 'receipts'
@@ -122,7 +127,10 @@ export const startConsumer = async (options: ConsumerOptions): Promise<RunningCo
     await assertTopology(channel)
     await channel.prefetch(PREFETCH)
 
-    const handle = async (message: ConsumeMessage): Promise<void> => {
+    const handle = (message: ConsumeMessage): Promise<void> =>
+        withRemoteSpan('order.placed consume', SpanKind.CONSUMER, message.properties.headers, () => consume(message))
+
+    const consume = async (message: ConsumeMessage): Promise<void> => {
         stats.delivered += 1
 
         let incoming: IncomingEvent
@@ -138,6 +146,8 @@ export const startConsumer = async (options: ConsumerOptions): Promise<RunningCo
 
         try {
             const result = await applyOrderPlaced(dataSource, incoming)
+
+            log.info({ messageId: incoming.messageId, orderId: incoming.event.data.orderId, result }, 'order.placed handled')
 
             if (result === 'applied') {
                 stats.effect += 1

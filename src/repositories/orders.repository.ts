@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common'
-import { DataSource } from 'typeorm'
+import { DataSource, LessThan } from 'typeorm'
 import { Order } from '../entities/order.entity'
+import { Receipt } from '../entities/receipt.entity'
 import { checkout } from '../services/checkout.service'
 import type { CheckoutInput } from '../services/checkout.service'
 import { layerLogger } from '../observability/logger'
@@ -56,11 +57,17 @@ export class OrdersRepository {
         return order?.userId ?? null
     }
 
-    listByUser(userId: string, limit?: number): Promise<Order[]> {
+    findReceipt(orderId: string): Promise<Receipt | null> {
+        log.info({ orderId }, 'receipt lookup')
+
+        return this.dataSource.getRepository(Receipt).findOneBy({ orderId })
+    }
+
+    listByUser(userId: string, limit?: number, beforeId?: string): Promise<Order[]> {
         return this.dataSource.getRepository(Order).find({
-            where: { userId },
+            where: beforeId ? { userId, id: LessThan(beforeId) } : { userId },
             relations: { items: true },
-            order: { createdAt: 'DESC' },
+            order: { id: 'DESC', items: { id: 'ASC' } },
             take: limit,
         })
     }

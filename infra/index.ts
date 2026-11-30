@@ -15,6 +15,7 @@ const SECRET_ENV = [
     'STORAGE_ACCESS_KEY',
     'STORAGE_SECRET_KEY',
     'STORAGE_BUCKET',
+    'PAYMENT_WEBHOOK_SECRET',
 ] as const
 
 const missing = SECRET_ENV.filter((name) => !process.env[name])
@@ -100,6 +101,7 @@ const deployment = new k8s.apps.v1.Deployment(
                             ports: [{ name: 'http', containerPort: APP_PORT }],
                             envFrom: [{ secretRef: { name: secret.metadata.name } }],
                             env: [
+                                { name: 'OTEL_SERVICE_NAME', value: 'marketplace-api' },
                                 { name: 'PORT', value: String(APP_PORT) },
                                 { name: 'STARTUP_DELAY_MS', value: String(STARTUP_DELAY_MS) },
                                 { name: 'SHUTDOWN_DRAIN_MS', value: String(SHUTDOWN_DRAIN_MS) },
@@ -130,6 +132,51 @@ const deployment = new k8s.apps.v1.Deployment(
     },
     options,
 )
+
+const BACKGROUND_WORKERS = [
+    { name: 'relay', entrypoint: 'dist/src/relay.js' },
+    { name: 'consumer', entrypoint: 'dist/src/consumer.js' },
+] as const
+
+const workers = BACKGROUND_WORKERS.map(({ name, entrypoint }) => {
+    const workerLabels = { app: `marketplace-${name}` }
+
+    return new k8s.apps.v1.Deployment(
+        name,
+        {
+            metadata: { name: `marketplace-${name}`, namespace: namespace.metadata.name, labels: workerLabels },
+            spec: {
+                replicas: 1,
+                selector: { matchLabels: workerLabels },
+                template: {
+                    metadata: { labels: workerLabels },
+                    spec: {
+                        securityContext: { runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532 },
+                        containers: [
+                            {
+                                name,
+                                image,
+                                imagePullPolicy: 'IfNotPresent',
+                                args: [entrypoint],
+                                envFrom: [{ secretRef: { name: secret.metadata.name } }],
+                                env: [
+                                    { name: 'OTEL_SERVICE_NAME', value: `marketplace-${name}` },
+                                    { name: 'REV', value: config.get('rev') ?? '1' },
+                                ],
+                                resources: {
+                                    requests: { cpu: '50m', memory: '128Mi' },
+                                    limits: { memory: '256Mi' },
+                                },
+                                securityContext: { allowPrivilegeEscalation: false },
+                            },
+                        ],
+                    },
+                },
+            },
+        },
+        options,
+    )
+})
 
 const service = new k8s.core.v1.Service(
     'api',
@@ -177,3 +224,5 @@ export const deploymentName = deployment.metadata.name
 export const serviceNodePort = service.spec.ports[0].nodePort
 export const pdbName = pdb.metadata.name
 export const hpaName = hpa.metadata.name
+
+export const workerNames = workers.map((worker) => worker.metadata.name)

@@ -19,7 +19,7 @@ export const REDACTED_PATHS = [
 
 export const logger = pino({
     level: process.env.LOG_LEVEL ?? 'info',
-    base: { service: 'marketplace-api' },
+    base: { service: process.env.OTEL_SERVICE_NAME ?? 'marketplace-api' },
     timestamp: pino.stdTimeFunctions.isoTime,
     formatters: { level: (label) => ({ level: label }) },
     redact: { paths: REDACTED_PATHS, censor: '[REDACTED]' },
